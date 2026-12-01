@@ -1,13 +1,18 @@
 // Rubik's Cube solver: a two-phase (Kociemba) solver with length optimisation.
 //
-// For every scrambled cube the program searches many phase-1 prefixes (in
-// increasing depth) and, for each, an optimal-length phase-2 completion under
-// a shrinking total-length cap, keeping the shortest combined solution found.
-// The same search also runs on the inverse cube (the inverted answer solves
-// the original), which often shaves a further move. All budgets are node
-// counts and all iteration orders are fixed, so two executions of this
-// program write byte-identical output: nothing here reads the clock, the
-// environment, or any randomness.
+// For every scrambled cube the program collects, for each of the three
+// phase-1 axes and for the inverse cube, every phase-1 prefix up to depth 12
+// in a single pruned walk (three pruning tables: twist x slice, flip x
+// slice, and twist x flip), then tries optimal phase-2 completions for the
+// prefixes in increasing estimated total length, keeping the shortest
+// combined solution found. A walk that shows no promising prefix within a
+// small probe allowance is abandoned early. While the incumbent still
+// leaves headroom, a second round of walks collects depth-13 prefixes:
+// subgroup states whose shortest phase-1 path is 13 moves are invisible to
+// the depth-12 passes, and one such split can be far shorter overall. All
+// budgets are node counts and all iteration orders are fixed, so two
+// executions of this program write byte-identical output: nothing here
+// reads the clock, the environment, or any randomness.
 //
 // Coordinates and pruning tables are generated at startup from the six basic
 // face turns; nothing is loaded from disk and no table ships with the entry.
@@ -157,7 +162,7 @@ function slicePermCube(s) { const ep = [0, 1, 2, 3, 4, 5, 6, 7].concat(permDecod
 const P2 = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16]; // U U2 U' D D2 D' R2 F2 L2 B2
 
 let twistMove, flipMove, sliceMove, cpermMove, epermMove, slicePermMove;
-let pruneTS, pruneFS, pruneCS, pruneES;
+let pruneTS, pruneFS, pruneTF, pruneCS, pruneES;
 
 function buildCoordMove(size, decode, encode, moves) {
   const table = new Uint16Array(size * moves.length);
@@ -197,6 +202,7 @@ function initTables() {
   slicePermMove = buildCoordMove(24, slicePermCube, (c) => slicePermOf(c.ep), P2);
   pruneTS = buildPrune(2187, 495, twistMove, sliceMove, ALL18, 0, GOAL_SLICE);
   pruneFS = buildPrune(2048, 495, flipMove, sliceMove, ALL18, 0, GOAL_SLICE);
+  pruneTF = buildPrune(2187, 2048, twistMove, flipMove, ALL18, 0, 0);
   pruneCS = buildPrune(40320, 24, cpermMove, slicePermMove, P2, 0, 0);
   pruneES = buildPrune(40320, 24, epermMove, slicePermMove, P2, 0, 0);
 }
@@ -218,16 +224,27 @@ function skipMove(face, lastFace) {
 
 const budget = { nodes: 0, limit: 0 };
 // Hard ceiling on the whole run's search work: at the observed node rate
-// this keeps the program far inside the 60 s wall on a single CPU, whatever
+// this keeps the program inside the 60 s wall on a single CPU, whatever
 // cubes the set holds. Allocations below are min(requested, what is left).
-const GLOBAL_NODE_CAP = 660_000_000;
+const GLOBAL_NODE_CAP = 640_000_000;
 const outOfBudget = () => budget.nodes >= budget.limit;
+
+// Phase-1 heuristic: max of the three projection distances. The twist x
+// flip table is only consulted when the two slice tables have not already
+// pruned the node (it is the largest table, so this keeps the walk fast).
+function phase1H(twist, flip, slice) {
+  let h = pruneTS[twist * 495 + slice];
+  const hf = pruneFS[flip * 495 + slice];
+  if (hf > h) h = hf;
+  return h;
+}
 
 // IDA* over phase-1 coordinates; calls cb(moves) for every goal sequence of
 // exactly the given depth. cb returns true to stop enumerating.
 function phase1Enum(twist, flip, slice, depth, lastFace, path, cb) {
   if (budget.nodes++ >= budget.limit) return true;
-  const h = Math.max(pruneTS[twist * 495 + slice], pruneFS[flip * 495 + slice]);
+  let h = phase1H(twist, flip, slice);
+  if (h <= depth) { const ht = pruneTF[twist * 2048 + flip]; if (ht > h) h = ht; }
   if (h > depth) return false;
   if (depth === 0) return h === 0 ? cb(path) : false;
   for (let m = 0; m < 18; m++) {
@@ -241,13 +258,42 @@ function phase1Enum(twist, flip, slice, depth, lastFace, path, cb) {
   return false;
 }
 
+// Single pruned walk over the phase-1 tree to depth 12 that collects every
+// goal prefix it reaches (any depth), as packed candidate records. The walk
+// stops early when the node allocation for this orientation runs out.
+// Candidate layout in one flat array, 6 fields per candidate:
+//   [est, d1, cperm, eperm, slicePerm, pathOffset]
+// with the path bytes in a parallel array (13 bytes per candidate).
+// The walk abandons an orientation early when its probe allowance is used
+// up without a single promising prefix (est at most incumbent - 2).
+const walk = { nodes: 0, limit: 0, probeLimit: Infinity, promising: 0 };
+function phase1Collect(twist, flip, slice, depth, lastFace, path, out) {
+  if (budget.nodes++ >= budget.limit) return true;
+  if (walk.nodes++ >= walk.limit) return true;
+  if (walk.nodes === walk.probeLimit && walk.promising === 0) return true;
+  let h = phase1H(twist, flip, slice);
+  if (h <= depth) { const ht = pruneTF[twist * 2048 + flip]; if (ht > h) h = ht; }
+  if (h > depth) return false;
+  if (h === 0) out(path);
+  if (depth === 0) return false;
+  for (let m = 0; m < 18; m++) {
+    const face = (m / 3) | 0;
+    if (skipMove(face, lastFace)) continue;
+    path.push(m);
+    const stop = phase1Collect(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth - 1, face, path, out);
+    path.pop();
+    if (stop) return true;
+  }
+  return false;
+}
+
 const attempt = { end: Infinity };
 
 // IDA* over phase-2 coordinates: a shortest completion of length <= maxDepth,
 // or null. Deterministic: depths and move order are fixed. A single attempt
 // is capped in nodes so one hard candidate cannot eat an orientation's
 // whole budget.
-function phase2Solve(cperm, eperm, sperm, maxDepth, attemptLimit = 2_000_000) {
+function phase2Solve(cperm, eperm, sperm, maxDepth, attemptLimit = 3_000_000) {
   attempt.end = budget.nodes + attemptLimit;
   const h0 = Math.max(pruneCS[cperm * 24 + sperm], pruneES[eperm * 24 + sperm]);
   const path = [];
@@ -299,36 +345,50 @@ function invertSolution(moves) {
   return out;
 }
 
-// Search one orientation of the cube for solutions shorter than
-// incumbentLen (or any solution when it is Infinity) until the node
-// allocation runs out. Returns the best move list found (or null).
-function improve(cube, nodeLimit, incumbentLen) {
-  budget.limit = budget.nodes + Math.min(nodeLimit, Math.max(0, GLOBAL_NODE_CAP - budget.nodes));
+// Search one orientation of the cube: collect every phase-1 prefix of
+// depth <= maxDepth (12 for the main passes, 13 for the hunt passes),
+// sort the candidates by their estimated total length (prefix depth +
+// phase-2 lower bound), then try optimal phase-2 completions best-first
+// under a shrinking cap. Returns the best move list found (shorter than
+// incumbentLen), or null.
+function improve(cube, walkLimit, incumbentLen, maxDepth = 12, probeLimit = Infinity) {
   let best = null;
   let bestLen = incumbentLen;
   const t0 = twistOf(cube.co), f0 = flipOf(cube.eo), s0 = sliceOf(cube.ep);
-  const lb = Math.max(pruneTS[t0 * 495 + s0], pruneFS[f0 * 495 + s0]);
-  for (let d1 = lb; d1 <= 12; d1++) {
-    if (d1 >= bestLen) break;
+  const cand = [];   // flat records, see phase1Collect
+  const paths = [];  // path bytes, 13 per candidate
+  walk.nodes = 0;
+  walk.limit = walkLimit;
+  walk.probeLimit = probeLimit;
+  walk.promising = 0;
+  const path = [];
+  phase1Collect(t0, f0, s0, maxDepth, -1, path, (p1) => {
+    const after = applyMoves(cube, p1);
+    const cp = cpermOf(after.cp), ep = epermOf(after.ep), sp = slicePermOf(after.ep);
+    const h2 = Math.max(pruneCS[cp * 24 + sp], pruneES[ep * 24 + sp]);
+    const est = p1.length + h2;
+    if (est <= bestLen - 2) walk.promising++;
+    if (est >= bestLen) return false;
+    cand.push(est, p1.length, cp, ep, sp, paths.length / 13);
+    for (let i = 0; i < 13; i++) paths.push(i < p1.length ? p1[i] : 0);
+    return false;
+  });
+  const n = cand.length / 6;
+  const order = new Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  order.sort((a, b) => (cand[a * 6] - cand[b * 6]) || (cand[a * 6 + 1] - cand[b * 6 + 1]) || (a - b));
+  for (const i of order) {
+    const est = cand[i * 6], d1 = cand[i * 6 + 1];
+    if (est >= bestLen) break;
     if (outOfBudget()) break;
-    let examined = 0;
-    const path = [];
-    phase1Enum(t0, f0, s0, d1, -1, path, (p1) => {
-      examined++;
-      if (examined > 8192) return true;
-      const after = applyMoves(cube, p1);
-      const cp = cpermOf(after.cp), ep = epermOf(after.ep), sp = slicePermOf(after.ep);
-      const h2 = Math.max(pruneCS[cp * 24 + sp], pruneES[ep * 24 + sp]);
-      if (d1 + h2 >= bestLen) return outOfBudget();
-      const cap = bestLen === Infinity ? 17 : bestLen - d1 - 1;
-      if (h2 > cap) return outOfBudget();
-      const p2 = phase2Solve(cp, ep, sp, cap);
-      if (p2) {
-        const total = mergeMoves(p1, p2);
-        if (total.length < bestLen) { best = total; bestLen = total.length; }
-      }
-      return outOfBudget();
-    });
+    const cp = cand[i * 6 + 2], ep = cand[i * 6 + 3], sp = cand[i * 6 + 4];
+    const off = cand[i * 6 + 5] * 13;
+    const p1 = paths.slice(off, off + d1);
+    const p2 = phase2Solve(cp, ep, sp, bestLen - d1 - 1);
+    if (p2) {
+      const total = mergeMoves(p1, p2);
+      if (total.length < bestLen) { best = total; bestLen = total.length; }
+    }
   }
   return best;
 }
@@ -336,9 +396,9 @@ function improve(cube, nodeLimit, incumbentLen) {
 // Plain first-solution search (generous budget), used only as a safety net
 // so every cube is answered even if the optimising budgets misbehave.
 function firstSolution(cube, nodeLimit = 5_000_000) {
-  budget.limit = budget.nodes + Math.min(nodeLimit, Math.max(0, GLOBAL_NODE_CAP - budget.nodes));
+  budget.limit = budget.nodes + Math.min(nodeLimit, Math.max(2_000_000, GLOBAL_NODE_CAP - budget.nodes));
   const t0 = twistOf(cube.co), f0 = flipOf(cube.eo), s0 = sliceOf(cube.ep);
-  const lb = Math.max(pruneTS[t0 * 495 + s0], pruneFS[f0 * 495 + s0]);
+  const lb = Math.max(pruneTS[t0 * 495 + s0], pruneFS[f0 * 495 + s0], pruneTF[t0 * 2048 + f0]);
   for (let d1 = lb; d1 <= 12; d1++) {
     let found = null;
     phase1Enum(t0, f0, s0, d1, -1, [], (p1) => {
@@ -371,37 +431,56 @@ function axisData(A) {
   return { A, Ainv, moveMap };
 }
 const AXES = [null, axisData(ROT_A), axisData(ROT_B)];
-// Node allocations per (axis, inverse) pass, in search order. Each cube's
-// passes are additionally clamped to that cube's own remaining budget, so
-// no cube can starve a later one.
-const PASS_BUDGETS = [15_000_000, 16_000_000, 9_000_000, 6_000_000, 9_000_000, 6_000_000];
-const CUBE_NODE_BUDGET = 65_000_000;
+// Node allocation for each orientation's phase-1 collection walk, in
+// search order; attempts draw on the cube's remaining budget instead.
+const WALK_BUDGETS = [18_000_000, 18_000_000, 13_000_000, 10_000_000, 13_000_000, 10_000_000];
+// Depth-13 hunt passes (same orientations, reordered: the R-L axis pair
+// first), run after the depth-12 passes while the incumbent still leaves
+// headroom. Each hunt walk also starts with a probe allowance.
+const HUNT_ORDER = [2, 3, 0, 1, 4, 5];
+const HUNT_BUDGETS = [14_000_000, 8_000_000, 9_000_000, 5_000_000, 6_000_000, 3_000_000];
+const PROBE_NODES = 2_500_000;
+const CUBE_NODE_BUDGET = 66_000_000;
 
 function solveCube(cube) {
   const solved = cube.cp.every((v, i) => v === i) && cube.co.every((v) => v === 0)
     && cube.ep.every((v, i) => v === i) && cube.eo.every((v) => v === 0);
   if (solved) return [];
-  // A guaranteed answer first (small allocation), then optimisation passes
-  // over the three phase-1 axes and the inverse cube, each capped by the
-  // incumbent: a pass only wins by finding something strictly shorter.
+  // A guaranteed answer first (small allocation), then one collection pass
+  // per (axis, inverse) orientation, each capped by the incumbent: a pass
+  // only wins by finding something strictly shorter.
   const cubeStart = budget.nodes;
-  const remaining = () => CUBE_NODE_BUDGET - (budget.nodes - cubeStart);
-  let best = firstSolution(cube, Math.min(5_000_000, remaining()));
-  let pass = 0;
+  const cubeEnd = cubeStart + Math.min(CUBE_NODE_BUDGET, Math.max(0, GLOBAL_NODE_CAP - cubeStart));
+  budget.limit = cubeEnd;
+  let best = firstSolution(cube, Math.min(5_000_000, cubeEnd - cubeStart));
+  budget.limit = cubeEnd;
+  const orientations = [];
   for (let a = 0; a < AXES.length; a++) {
     const ax = AXES[a];
     const cA = ax ? mul(mul(ax.Ainv, cube), ax.A) : cube;
-    for (const invFlag of [false, true]) {
-      const alloc = Math.min(PASS_BUDGETS[pass++], remaining());
-      if (alloc <= 0 || (best && best.length <= 17)) return best;
-      const target = invFlag ? invertCube(cA) : cA;
-      let sol = improve(target, alloc, best ? best.length : Infinity);
-      if (!sol) continue;
-      if (invFlag) sol = invertSolution(sol);
-      if (ax) sol = sol.map((m) => ax.moveMap[m]);
-      if (!best || sol.length < best.length) best = sol;
+    for (const invFlag of [false, true]) orientations.push({ ax, cA, invFlag });
+  }
+  const runPass = (o, walkLimit, maxDepth) => {
+    if (best && best.length <= 14) return;
+    if (budget.nodes >= cubeEnd) return;
+    const target = o.invFlag ? invertCube(o.cA) : o.cA;
+    let sol = improve(target, walkLimit, best ? best.length : Infinity, maxDepth, PROBE_NODES);
+    budget.limit = cubeEnd;
+    if (!sol) return;
+    if (o.invFlag) sol = invertSolution(sol);
+    if (o.ax) sol = sol.map((m) => o.ax.moveMap[m]);
+    if (!best || sol.length < best.length) best = sol;
+  };
+  for (let p = 0; p < orientations.length; p++) runPass(orientations[p], WALK_BUDGETS[p], 12);
+  // Depth-13 hunt: splits one move deeper reach subgroup states whose
+  // shortest phase-1 path is 13, which the depth-12 passes cannot see.
+  if (best && best.length >= 16) {
+    for (let h = 0; h < HUNT_ORDER.length; h++) {
+      if (best.length <= 15) break;
+      runPass(orientations[HUNT_ORDER[h]], HUNT_BUDGETS[h], 13);
     }
   }
+  if (!best) best = firstSolution(cube, 200_000_000);
   return best ?? [];
 }
 
