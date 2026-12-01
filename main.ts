@@ -220,7 +220,7 @@ const budget = { nodes: 0, limit: 0 };
 // Hard ceiling on the whole run's search work: at the observed node rate
 // this keeps the program far inside the 60 s wall on a single CPU, whatever
 // cubes the set holds. Allocations below are min(requested, what is left).
-const GLOBAL_NODE_CAP = 420_000_000;
+const GLOBAL_NODE_CAP = 660_000_000;
 const outOfBudget = () => budget.nodes >= budget.limit;
 
 // IDA* over phase-1 coordinates; calls cb(moves) for every goal sequence of
@@ -299,15 +299,17 @@ function invertSolution(moves) {
   return out;
 }
 
-// Search one orientation of the cube for ever-shorter solutions until the
-// node budget runs out. Returns the best move list found (or null).
-function improve(cube, nodeLimit) {
+// Search one orientation of the cube for solutions shorter than
+// incumbentLen (or any solution when it is Infinity) until the node
+// allocation runs out. Returns the best move list found (or null).
+function improve(cube, nodeLimit, incumbentLen) {
   budget.limit = budget.nodes + Math.min(nodeLimit, Math.max(0, GLOBAL_NODE_CAP - budget.nodes));
   let best = null;
+  let bestLen = incumbentLen;
   const t0 = twistOf(cube.co), f0 = flipOf(cube.eo), s0 = sliceOf(cube.ep);
   const lb = Math.max(pruneTS[t0 * 495 + s0], pruneFS[f0 * 495 + s0]);
   for (let d1 = lb; d1 <= 12; d1++) {
-    if (best && d1 >= best.length) break;
+    if (d1 >= bestLen) break;
     if (outOfBudget()) break;
     let examined = 0;
     const path = [];
@@ -317,13 +319,13 @@ function improve(cube, nodeLimit) {
       const after = applyMoves(cube, p1);
       const cp = cpermOf(after.cp), ep = epermOf(after.ep), sp = slicePermOf(after.ep);
       const h2 = Math.max(pruneCS[cp * 24 + sp], pruneES[ep * 24 + sp]);
-      if (best && d1 + h2 >= best.length) return outOfBudget();
-      const cap = best ? best.length - d1 - 1 : 17;
+      if (d1 + h2 >= bestLen) return outOfBudget();
+      const cap = bestLen === Infinity ? 17 : bestLen - d1 - 1;
       if (h2 > cap) return outOfBudget();
       const p2 = phase2Solve(cp, ep, sp, cap);
       if (p2) {
         const total = mergeMoves(p1, p2);
-        if (!best || total.length < best.length) best = total;
+        if (total.length < bestLen) { best = total; bestLen = total.length; }
       }
       return outOfBudget();
     });
@@ -333,8 +335,8 @@ function improve(cube, nodeLimit) {
 
 // Plain first-solution search (generous budget), used only as a safety net
 // so every cube is answered even if the optimising budgets misbehave.
-function firstSolution(cube) {
-  budget.limit = budget.nodes + Math.min(150_000_000, Math.max(0, GLOBAL_NODE_CAP - budget.nodes));
+function firstSolution(cube, nodeLimit = 5_000_000) {
+  budget.limit = budget.nodes + Math.min(nodeLimit, Math.max(0, GLOBAL_NODE_CAP - budget.nodes));
   const t0 = twistOf(cube.co), f0 = flipOf(cube.eo), s0 = sliceOf(cube.ep);
   const lb = Math.max(pruneTS[t0 * 495 + s0], pruneFS[f0 * 495 + s0]);
   for (let d1 = lb; d1 <= 12; d1++) {
@@ -350,19 +352,57 @@ function firstSolution(cube) {
   return [];
 }
 
-const NODE_BUDGET_PER_ORIENTATION = 30_000_000;
+// Whole-cube rotations used as conjugation operators: solving the cube
+// conjugated by a rotation runs the two-phase search with the phase-1 axis
+// on a different pair of faces, which often shortens the total. The two
+// tuples are the rotations about the R-L axis and about the F-B axis,
+// derived from the facelet geometry.
+const ROT_A = { cp: [3, 2, 6, 7, 0, 1, 5, 4], co: [2, 1, 2, 1, 1, 2, 1, 2], ep: [11, 3, 10, 7, 8, 1, 9, 5, 0, 2, 6, 4], eo: [0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0] };
+const ROT_B = { cp: [1, 5, 6, 2, 0, 4, 7, 3], co: [1, 2, 1, 2, 2, 1, 2, 1], ep: [2, 9, 6, 10, 0, 8, 4, 11, 1, 5, 7, 3], eo: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] };
+
+const cubeKey = (c) => c.cp.join(',') + '|' + c.co.join(',') + '|' + c.ep.join(',') + '|' + c.eo.join(',');
+const MOVE_INDEX = new Map(MOVE.map((m, i) => [cubeKey(m), i]));
+
+// For a rotation A the search runs on the conjugated cube A^-1 c A, and a
+// solution's moves map back by m -> A m A^-1 (always itself a single move).
+function axisData(A) {
+  const Ainv = invertCube(A);
+  const moveMap = MOVE.map((m) => MOVE_INDEX.get(cubeKey(mul(mul(A, m), Ainv))));
+  return { A, Ainv, moveMap };
+}
+const AXES = [null, axisData(ROT_A), axisData(ROT_B)];
+// Node allocations per (axis, inverse) pass, in search order. Each cube's
+// passes are additionally clamped to that cube's own remaining budget, so
+// no cube can starve a later one.
+const PASS_BUDGETS = [15_000_000, 16_000_000, 9_000_000, 6_000_000, 9_000_000, 6_000_000];
+const CUBE_NODE_BUDGET = 65_000_000;
 
 function solveCube(cube) {
   const solved = cube.cp.every((v, i) => v === i) && cube.co.every((v) => v === 0)
     && cube.ep.every((v, i) => v === i) && cube.eo.every((v) => v === 0);
   if (solved) return [];
-  let best = improve(cube, NODE_BUDGET_PER_ORIENTATION);
-  const inv = improve(invertCube(cube), NODE_BUDGET_PER_ORIENTATION);
-  if (inv) {
-    const invSol = invertSolution(inv);
-    if (!best || invSol.length < best.length) best = invSol;
+  // A guaranteed answer first (small allocation), then optimisation passes
+  // over the three phase-1 axes and the inverse cube, each capped by the
+  // incumbent: a pass only wins by finding something strictly shorter.
+  const cubeStart = budget.nodes;
+  const remaining = () => CUBE_NODE_BUDGET - (budget.nodes - cubeStart);
+  let best = firstSolution(cube, Math.min(5_000_000, remaining()));
+  let pass = 0;
+  for (let a = 0; a < AXES.length; a++) {
+    const ax = AXES[a];
+    const cA = ax ? mul(mul(ax.Ainv, cube), ax.A) : cube;
+    for (const invFlag of [false, true]) {
+      const alloc = Math.min(PASS_BUDGETS[pass++], remaining());
+      if (alloc <= 0 || (best && best.length <= 17)) return best;
+      const target = invFlag ? invertCube(cA) : cA;
+      let sol = improve(target, alloc, best ? best.length : Infinity);
+      if (!sol) continue;
+      if (invFlag) sol = invertSolution(sol);
+      if (ax) sol = sol.map((m) => ax.moveMap[m]);
+      if (!best || sol.length < best.length) best = sol;
+    }
   }
-  return best ?? firstSolution(cube);
+  return best ?? [];
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ((m % 3) === 1 ? '2' : (m % 3) === 2 ? "'" : '');
