@@ -6,11 +6,13 @@
 // slice, and twist x flip), then tries optimal phase-2 completions for the
 // prefixes in increasing estimated total length, keeping the shortest
 // combined solution found. A walk that shows no promising prefix within a
-// small probe allowance is abandoned early. While the incumbent still
-// leaves headroom, a second round of walks collects depth-13 prefixes:
-// subgroup states whose shortest phase-1 path is 13 moves are invisible to
-// the depth-12 passes, and one such split can be far shorter overall. All
-// budgets are node counts and all iteration orders are fixed, so two
+// small probe allowance is abandoned early. Once every cube of the set has
+// an incumbent, a second stage spends the node budget the first stage left
+// on the cubes still longest: deep walks collecting depth-13 prefixes
+// (subgroup states whose shortest phase-1 path is 13 moves are invisible
+// to the depth-12 passes, and one such split can be far shorter overall),
+// with a walk budget per orientation several times the first stage's.
+// All budgets are node counts and all iteration orders are fixed, so two
 // executions of this program write byte-identical output: nothing here
 // reads the clock, the environment, or any randomness.
 //
@@ -434,13 +436,45 @@ const AXES = [null, axisData(ROT_A), axisData(ROT_B)];
 // Node allocation for each orientation's phase-1 collection walk, in
 // search order; attempts draw on the cube's remaining budget instead.
 const WALK_BUDGETS = [18_000_000, 18_000_000, 13_000_000, 10_000_000, 13_000_000, 10_000_000];
-// Depth-13 hunt passes (same orientations, reordered: the R-L axis pair
-// first), run after the depth-12 passes while the incumbent still leaves
-// headroom. Each hunt walk also starts with a probe allowance.
-const HUNT_ORDER = [2, 3, 0, 1, 4, 5];
-const HUNT_BUDGETS = [14_000_000, 8_000_000, 9_000_000, 5_000_000, 6_000_000, 3_000_000];
 const PROBE_NODES = 2_500_000;
 const CUBE_NODE_BUDGET = 66_000_000;
+// Second-stage depth-13 hunts (same orientations, reordered: the R-L axis
+// pair first). Each hunt walk gets a much larger budget than a first-stage
+// walk and a larger probe allowance; a cube's hunt stops as soon as a
+// strictly shorter solution is found.
+const HUNT_ORDER = [2, 3, 0, 1, 4, 5];
+const HUNT_WALK_BUDGET = 45_000_000;
+const HUNT_PROBE_NODES = 10_000_000;
+const HUNT_ALLOWANCE_20 = 150_000_000; // per-cube hunt allowance, incumbent >= 20
+const HUNT_ALLOWANCE_19 = 110_000_000; // per-cube hunt allowance, incumbent == 19
+// The second stage stops drawing on the global budget at this many nodes,
+// keeping the last slice of the cap as a reserve.
+const STAGE2_NODE_SOFT_CAP = 615_000_000;
+
+function orientationsOf(cube) {
+  const orientations = [];
+  for (let a = 0; a < AXES.length; a++) {
+    const ax = AXES[a];
+    const cA = ax ? mul(mul(ax.Ainv, cube), ax.A) : cube;
+    for (const invFlag of [false, true]) orientations.push({ ax, cA, invFlag });
+  }
+  return orientations;
+}
+
+// One collection pass over a single orientation; returns the improved
+// incumbent (or the old one). budget.limit must already be set by the
+// caller; it is restored to that same limit after the pass.
+function runPass(cube, orientations, o, walkLimit, maxDepth, best, probeLimit = PROBE_NODES) {
+  if (budget.nodes >= budget.limit) return best;
+  const limit = budget.limit;
+  const target = o.invFlag ? invertCube(o.cA) : o.cA;
+  let sol = improve(target, walkLimit, best ? best.length : Infinity, maxDepth, probeLimit);
+  budget.limit = limit;
+  if (!sol) return best;
+  if (o.invFlag) sol = invertSolution(sol);
+  if (o.ax) sol = sol.map((m) => o.ax.moveMap[m]);
+  return (!best || sol.length < best.length) ? sol : best;
+}
 
 function solveCube(cube) {
   const solved = cube.cp.every((v, i) => v === i) && cube.co.every((v) => v === 0)
@@ -448,40 +482,42 @@ function solveCube(cube) {
   if (solved) return [];
   // A guaranteed answer first (small allocation), then one collection pass
   // per (axis, inverse) orientation, each capped by the incumbent: a pass
-  // only wins by finding something strictly shorter.
+  // only wins by finding something strictly shorter. Once three passes
+  // have run and the incumbent is at most 17, the remaining depth-12
+  // passes are skipped: the set-level second stage spends the saved nodes
+  // on depth-13 hunts for the cubes that are still long.
   const cubeStart = budget.nodes;
   const cubeEnd = cubeStart + Math.min(CUBE_NODE_BUDGET, Math.max(0, GLOBAL_NODE_CAP - cubeStart));
   budget.limit = cubeEnd;
   let best = firstSolution(cube, Math.min(5_000_000, cubeEnd - cubeStart));
   budget.limit = cubeEnd;
-  const orientations = [];
-  for (let a = 0; a < AXES.length; a++) {
-    const ax = AXES[a];
-    const cA = ax ? mul(mul(ax.Ainv, cube), ax.A) : cube;
-    for (const invFlag of [false, true]) orientations.push({ ax, cA, invFlag });
-  }
-  const runPass = (o, walkLimit, maxDepth) => {
-    if (best && best.length <= 14) return;
-    if (budget.nodes >= cubeEnd) return;
-    const target = o.invFlag ? invertCube(o.cA) : o.cA;
-    let sol = improve(target, walkLimit, best ? best.length : Infinity, maxDepth, PROBE_NODES);
-    budget.limit = cubeEnd;
-    if (!sol) return;
-    if (o.invFlag) sol = invertSolution(sol);
-    if (o.ax) sol = sol.map((m) => o.ax.moveMap[m]);
-    if (!best || sol.length < best.length) best = sol;
-  };
-  for (let p = 0; p < orientations.length; p++) runPass(orientations[p], WALK_BUDGETS[p], 12);
-  // Depth-13 hunt: splits one move deeper reach subgroup states whose
-  // shortest phase-1 path is 13, which the depth-12 passes cannot see.
-  if (best && best.length >= 16) {
-    for (let h = 0; h < HUNT_ORDER.length; h++) {
-      if (best.length <= 15) break;
-      runPass(orientations[HUNT_ORDER[h]], HUNT_BUDGETS[h], 13);
-    }
+  const orientations = orientationsOf(cube);
+  for (let p = 0; p < orientations.length; p++) {
+    if (best && best.length <= 14) break;
+    if (p >= 3 && best && best.length <= 17) break;
+    best = runPass(cube, orientations, orientations[p], WALK_BUDGETS[p], 12, best);
   }
   if (!best) best = firstSolution(cube, 200_000_000);
   return best ?? [];
+}
+
+// Second stage: depth-13 hunts for the cubes the first stage left longest,
+// longest first (ties by set order). A cube's hunt runs the orientations
+// in HUNT_ORDER with large walk budgets and stops the moment a strictly
+// shorter solution appears; per-cube allowances and the stage's soft cap
+// bound the total spend.
+function huntCube(cube, best) {
+  const startLen = best.length;
+  const allowance = startLen >= 20 ? HUNT_ALLOWANCE_20 : HUNT_ALLOWANCE_19;
+  const huntEnd = Math.min(budget.nodes + allowance, STAGE2_NODE_SOFT_CAP, GLOBAL_NODE_CAP);
+  budget.limit = huntEnd;
+  const orientations = orientationsOf(cube);
+  for (let h = 0; h < HUNT_ORDER.length; h++) {
+    if (best.length < startLen) break;
+    if (budget.nodes >= huntEnd) break;
+    best = runPass(cube, orientations, orientations[HUNT_ORDER[h]], HUNT_WALK_BUDGET, 13, best, HUNT_PROBE_NODES);
+  }
+  return best;
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ((m % 3) === 1 ? '2' : (m % 3) === 2 ? "'" : '');
@@ -493,9 +529,22 @@ const moveName = (m) => FACES[(m / 3) | 0] + ((m % 3) === 1 ? '2' : (m % 3) === 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 initTables();
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const jobs = [];
+for (const id of ids) {
   const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-  const moves = solveCube(cube);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  jobs.push({ id, cube, moves: solveCube(cube) });
+}
+// Second stage: hunt for the longest cubes first, ties in set order.
+const huntOrder = jobs
+  .map((job, i) => ({ job, i }))
+  .filter(({ job }) => job.moves.length >= 19)
+  .sort((a, b) => (b.job.moves.length - a.job.moves.length) || (a.i - b.i));
+for (const { job } of huntOrder) {
+  if (budget.nodes >= STAGE2_NODE_SOFT_CAP) break;
+  job.moves = huntCube(job.cube, job.moves);
+}
+for (const job of jobs) {
+  mkdirSync(join(O, job.id), { recursive: true });
+  writeFileSync(join(O, job.id, 'solution.txt'), job.moves.map(moveName).join(' ') + '\n');
 }
